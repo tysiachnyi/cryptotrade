@@ -26,7 +26,63 @@ VOL_SMA_LONG = int(os.getenv("VOL_SMA_LONG", "50"))
 STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.0045"))  # 0.45%
 TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.009"))  # 0.9%
 COOLDOWN_SEC = int(os.getenv("COOLDOWN_SEC", "180"))
+USE_BAR_CLOSE = os.getenv("USE_BAR_CLOSE", "true").lower() == "true"
+HTF_INTERVAL = os.getenv("HTF_INTERVAL", Client.KLINE_INTERVAL_5MINUTE)
+ATR_PERIOD = int(os.getenv("ATR_PERIOD", "14"))
+ATR_MULT_SL = float(os.getenv("ATR_MULT_SL", "1.2"))
+ATR_MULT_TP = float(os.getenv("ATR_MULT_TP", "2.0"))
 _last_trade_ts = 0.0
+
+# Exchange filters cache
+_symbol_filters_cache: dict[str, dict] = {}
+
+def _get_symbol_filters(sym: str) -> dict:
+    if sym in _symbol_filters_cache:
+        return _symbol_filters_cache[sym]
+    info = client.get_symbol_info(sym)
+    if not info:
+        raise ValueError(f"Symbol info not found for {sym}")
+    filters = {f["filterType"]: f for f in info.get("filters", [])}
+    _symbol_filters_cache[sym] = filters
+    return filters
+
+def _round_step(value: float, step: float) -> float:
+    if step <= 0:
+        return value
+    return (int(value / step)) * step
+
+def _apply_symbol_filters(sym: str, side: str, qty: float, price: float | None = None) -> tuple[float, float | None, str | None]:
+    """Return (adj_qty, adj_price, error) after applying LOT_SIZE, MIN_NOTIONAL, PRICE_FILTER.
+    For market orders, price is only used to validate MIN_NOTIONAL.
+    """
+    filters = _get_symbol_filters(sym)
+    lot = filters.get("LOT_SIZE", {})
+    step_size = float(lot.get("stepSize", 0.0) or 0.0)
+    min_qty = float(lot.get("minQty", 0.0) or 0.0)
+    max_qty = float(lot.get("maxQty", 0.0) or 0.0)
+    adj_qty = qty
+    if step_size > 0:
+        adj_qty = _round_step(adj_qty, step_size)
+    if min_qty > 0 and adj_qty < min_qty:
+        return adj_qty, price, f"Qty {adj_qty} below minQty {min_qty}"
+    if max_qty > 0 and adj_qty > max_qty:
+        adj_qty = max_qty
+
+    # MIN_NOTIONAL validation
+    min_notional = filters.get("MIN_NOTIONAL") or filters.get("NOTIONAL")
+    if min_notional:
+        min_not = float(min_notional.get("minNotional") or min_notional.get("notional", 0.0) or 0.0)
+        if price is not None and adj_qty * price < min_not:
+            return adj_qty, price, f"Notional {adj_qty*price:.4f} below minimum {min_not}"
+
+    # PRICE_FILTER (for limit orders; market we can ignore adjusting price)
+    if price is not None:
+        pf = filters.get("PRICE_FILTER", {})
+        tick = float(pf.get("tickSize", 0.0) or 0.0)
+        if tick > 0:
+            price = _round_step(price, tick)
+
+    return adj_qty, price, None
 
 # Trading performance tracking
 # Persist trade history next to this script (not the current working directory)
@@ -240,6 +296,22 @@ def get_current_price():
     return None
 
 
+def _calc_atr(candles, period: int) -> float | None:
+    if len(candles) < period + 1:
+        return None
+    trs = []
+    for i in range(1, len(candles)):
+        high = float(candles[i][2])
+        low = float(candles[i][3])
+        prev_close = float(candles[i-1][4])
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        trs.append(tr)
+    trs = trs[-period:]
+    if not trs:
+        return None
+    return sum(trs) / len(trs)
+
+
 def analyze_market():
     """Analyze market using SMA crossover and volume confirmation.
 
@@ -249,7 +321,7 @@ def analyze_market():
     """
     global _last_trade_ts
     interval = Client.KLINE_INTERVAL_1MINUTE
-    limit = max(SMA_LONG, VOL_SMA_LONG) + 5
+    limit = max(SMA_LONG, VOL_SMA_LONG, ATR_PERIOD + 1) + 5
     candles = client.get_klines(symbol=symbol, interval=interval, limit=limit)
 
     closes = [float(c[4]) for c in candles]
@@ -262,11 +334,17 @@ def analyze_market():
     def sma(series: list[float], window: int) -> float:
         return sum(series[-window:]) / window
 
-    sma_s = sma(closes, SMA_SHORT)
-    sma_l = sma(closes, SMA_LONG)
-    vol_s = sma(vols, VOL_SMA_SHORT)
-    vol_l = sma(vols, VOL_SMA_LONG)
-    price = closes[-1]
+    # If using bar-close confirmation, drop the last (possibly open) candle
+    use_closes = closes[:-1] if USE_BAR_CLOSE and len(closes) > 1 else closes
+    use_vols = vols[:-1] if USE_BAR_CLOSE and len(vols) > 1 else vols
+    use_candles = candles[:-1] if USE_BAR_CLOSE and len(candles) > 1 else candles
+
+    sma_s = sma(use_closes, SMA_SHORT)
+    sma_l = sma(use_closes, SMA_LONG)
+    vol_s = sma(use_vols, VOL_SMA_SHORT)
+    vol_l = sma(use_vols, VOL_SMA_LONG)
+    price = use_closes[-1]
+    atr = _calc_atr(use_candles, ATR_PERIOD)
 
     # Position state from history (FIFO open lots)
     pnl = calculate_pnl()
@@ -277,6 +355,22 @@ def analyze_market():
         f"SMA{SMA_SHORT}/{SMA_LONG}: {sma_s:.2f}/{sma_l:.2f} | VolSMA{VOL_SMA_SHORT}/{VOL_SMA_LONG}: {vol_s:.2f}/{vol_l:.2f} | Price: {price:.2f} | OpenQty: {open_qty:.6f}"
     )
 
+    # Higher timeframe trend filter
+    try:
+        htf_candles = client.get_klines(symbol=symbol, interval=HTF_INTERVAL, limit=max(50, SMA_LONG))
+        htf_closes = [float(c[4]) for c in htf_candles]
+        # Apply bar-close for HTF as well
+        if USE_BAR_CLOSE and len(htf_closes) > 1:
+            htf_closes = htf_closes[:-1]
+        def htf_sma(window: int) -> float:
+            return sum(htf_closes[-window:]) / window
+        htf_s = htf_sma(min(20, len(htf_closes))) if len(htf_closes) >= 20 else sma_s
+        htf_l = htf_sma(min(50, len(htf_closes))) if len(htf_closes) >= 50 else sma_l
+    except Exception:
+        htf_s, htf_l = sma_s, sma_l
+
+    trend_ok = htf_s > htf_l
+
     now = time.time()
     if now - _last_trade_ts < COOLDOWN_SEC:
         remaining = int(COOLDOWN_SEC - (now - _last_trade_ts))
@@ -284,16 +378,31 @@ def analyze_market():
         return
 
     # BUY logic
-    if open_qty <= 1e-8 and sma_s > sma_l and vol_s > vol_l:
-        print("Signal: BUY (SMA and volume confirmation)")
-        place_order("BUY", TRADE_QTY)
+    if open_qty <= 1e-8 and sma_s > sma_l and vol_s > vol_l and trend_ok:
+        if USE_BAR_CLOSE:
+            # Require last candle to be closed; approximate by checking kline open time cadence
+            pass
+        print("Signal: BUY (SMA+Vol with HTF trend)")
+        # Ensure filters and notional are respected
+        adj_qty, _, err = _apply_symbol_filters(symbol, "BUY", TRADE_QTY, price=price)
+        if err:
+            print(f"Cannot BUY: {err}")
+            return
+        place_order("BUY", adj_qty)
         _last_trade_ts = time.time()
         return
 
     # SELL logic
     if open_qty > 1e-8:
-        stop_hit = avg_entry > 0 and price <= avg_entry * (1 - STOP_LOSS_PCT)
-        tp_hit = avg_entry > 0 and price >= avg_entry * (1 + TAKE_PROFIT_PCT)
+        # ATR-based dynamic SL/TP if ATR available; otherwise fallback to pct
+        if atr is not None and avg_entry > 0:
+            sl_px = avg_entry - ATR_MULT_SL * atr
+            tp_px = avg_entry + ATR_MULT_TP * atr
+            stop_hit = price <= sl_px
+            tp_hit = price >= tp_px
+        else:
+            stop_hit = avg_entry > 0 and price <= avg_entry * (1 - STOP_LOSS_PCT)
+            tp_hit = avg_entry > 0 and price >= avg_entry * (1 + TAKE_PROFIT_PCT)
         trend_down = sma_s < sma_l
         if stop_hit or tp_hit or trend_down:
             reason = (
@@ -304,7 +413,11 @@ def analyze_market():
             # round to 6 decimals to meet step sizes for BTC
             qty = float(f"{qty:.6f}")
             if qty > 0:
-                place_order("SELL", qty)
+                adj_qty, _, err = _apply_symbol_filters(symbol, "SELL", qty, price=price)
+                if err:
+                    print(f"Cannot SELL: {err}")
+                    return
+                place_order("SELL", adj_qty)
                 _last_trade_ts = time.time()
                 return
 
@@ -375,10 +488,15 @@ def place_order(side, quantity=0.001):
             return
 
     try:
+        # Apply symbol filters before sending order
+        adj_qty, _, err = _apply_symbol_filters(symbol, side, quantity, price=latest_price)
+        if err:
+            print(f"Order blocked: {err}")
+            return
         order = client.create_order(
-            symbol=symbol, side=side, type=Client.ORDER_TYPE_MARKET, quantity=quantity
+            symbol=symbol, side=side, type=Client.ORDER_TYPE_MARKET, quantity=adj_qty
         )
-        print(f"Order placed: {side} {quantity} BTC")
+        print(f"Order placed: {side} {adj_qty} BTC")
         print(order)
 
         # Determine the best estimate for execution price and record the trade
@@ -386,7 +504,7 @@ def place_order(side, quantity=0.001):
         if exec_price is None:
             print("Warning: Could not determine execution price; skipping trade record.")
         else:
-            record_trade(side, quantity, float(exec_price), order["orderId"])
+            record_trade(side, adj_qty, float(exec_price), order["orderId"])
 
     except BinanceAPIException as e:
         print(f"Binance API error: {e}")
